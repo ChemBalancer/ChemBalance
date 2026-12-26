@@ -1,664 +1,171 @@
-// components/EquationBalancerPlayground.tsx
-// @ts-nocheck
-import React, { useMemo, useState, useEffect, useRef } from "react";
-import {
-  splitEquation,
-  parseSpecies,
-  countElementsInFormula,
-  multiplyCounts,
-  sumCounts,
-  mergeElements,
-} from "../lib/chem/parser";
+import React,{useEffect,useMemo,useRef,useState} from "react";
+import {motion, AnimatePresence, useReducedMotion} from "framer-motion";
+import {flushSync} from "react-dom";
+import {parseDraft,countElementsInFormula,normalizeArrow,MAX_COEFFICIENT} from "../lib/chem/parser";
+import {analyzeBalanceability,Coefficients,Side} from "../lib/chem/solver";
+import {reactionCounts} from "../lib/chem/reaction";
+import {PUZZLES,utcDate} from "../lib/puzzles";
+import {recordCompletion,recordRecent} from "../lib/progress";
+import {track} from "../lib/analytics";
+import Formula from "./Formula";
 
-import { AnimatePresence } from "framer-motion";
-import { Motion, springy, fadeUp } from "./ui/Motion";
-import { analyzeBalanceability, solveEquation } from "../lib/chem/solver";
-
-// ---- Minimal types for state ----
-type SplitEq = { left: string[]; right: string[] } | null;
-type Coeffs = { left: number[]; right: number[] };
-
-// ---- Small helpers / UI bits ----
-function parseIntOr(v: string, fallback = 1) {
-  const n = parseInt(v, 10);
-  return Number.isFinite(n) ? n : fallback;
-}
-
-function prettyFormula(formula: string) {
-  // Render digits as subscripts visually
-  return (
-    <span className="inline-flex flex-wrap items-end">
-      {formula
-        .replace(/\s+/g, "")
-        .split("")
-        .map((ch, i) =>
-          /\d/.test(ch) ? <sub key={i}>{ch}</sub> : <span key={i}>{ch}</span>
-        )}
-    </span>
-  );
-}
-
-function Badge({
-  children,
-  variant = "neutral",
-}: {
-  children: React.ReactNode;
-  variant?: "neutral" | "good" | "warn" | "bad";
-}) {
-  const styles: Record<string, string> = {
-    neutral:
-      "bg-zinc-100 text-zinc-800 border-zinc-200 " +
-      "dark:bg-zinc-800 dark:text-zinc-100 dark:border-zinc-700",
-    good:
-      "bg-emerald-100 text-emerald-800 border-emerald-200 " +
-      "dark:bg-emerald-900 dark:text-emerald-50 dark:border-emerald-800",
-    warn:
-      "bg-amber-100 text-amber-800 border-amber-200 " +
-      "dark:bg-amber-900 dark:text-amber-50 dark:border-amber-800",
-    bad:
-      "bg-rose-100 text-rose-800 border-rose-200 " +
-      "dark:bg-rose-900 dark:text-rose-50 dark:border-rose-800",
-  };
-  return (
-    <span className={`px-2 py-0.5 rounded-full text-xs border ${styles[variant]}`}>
-      {children}
-    </span>
-  );
-}
-
-const totalAtoms = (sum: Record<string, number>) =>
-  Object.values(sum || {}).reduce((a, b) => a + b, 0);
-
-function ElementSummary({ sum }: { sum: Record<string, number> }) {
-  const entries = Object.entries(sum || {}).sort(([a], [b]) => a.localeCompare(b));
-  if (!entries.length) return null;
-  return (
-    <div className="mt-3 flex flex-col gap-1 text-sm">
-      {entries.map(([el, n]) => (
-        <div
-          key={el}
-          className="
-  px-2 py-1 rounded-lg text-xs font-semibold
-  bg-white text-zinc-900
-  dark:bg-zinc-700 dark:text-white    <— ADD THIS
-  border select-none
-"
-        >
-          {el}: {n}
-        </div>
-      ))}
+const DEFAULT="C3H8 + O2 -> CO2 + H2O";
+type Mode="playground"|"daily"|"practice"|"preview";
+type Props={initialEquation?:string;mode?:Mode;puzzleId?:string;date?:string;compact?:boolean;onComplete?:(assisted:boolean,moves:number)=>void};
+function Chip({formula,value,onChange}:{formula:string;value:number;onChange:(n:number)=>void}){
+  const reduce=useReducedMotion();
+  return <motion.div layout={!reduce} initial={reduce?false:{opacity:0,scale:.86,y:10}} animate={{opacity:1,scale:1,y:0}} exit={{opacity:0,scale:.88}}
+    whileHover={reduce?undefined:{y:-3,rotate:-.8}} transition={{type:"spring",stiffness:390,damping:27}} className="molecule-chip">
+    <div className="coefficient-control">
+      <button className="adjust" aria-label={"Increase coefficient of "+formula} disabled={value>=MAX_COEFFICIENT} onClick={()=>onChange(value+1)}>+</button>
+      <input aria-label={"Coefficient of "+formula} type="text" inputMode="numeric" pattern="[0-9]*" className="coefficient" value={value} style={{width:Math.max(1.6,String(value).length*.7)+"em"}} onFocus={e=>e.target.select()}
+        onChange={e=>{const v=e.target.value;if(/^\d+$/.test(v)&&Number(v)>=1&&Number(v)<=MAX_COEFFICIENT)onChange(Number(v));}}
+        onKeyDown={e=>{if(e.key==="ArrowUp"||e.key==="ArrowDown"){e.preventDefault();onChange(value+(e.key==="ArrowUp"?1:-1));}}}/>
+      <button className="adjust" aria-label={"Decrease coefficient of "+formula} disabled={value<=1} onClick={()=>onChange(value-1)}>−</button>
     </div>
-  );
+    <Formula formula={formula}/>
+  </motion.div>;
 }
-
-function CoeffPill({
-  value,
-  onDec,
-  onInc,
-}: {
-  value: number;
-  onDec: () => void;
-  onInc: () => void;
-}) {
-  return (
-    <div className="relative flex items-center">
-      {/* Vertical controls appear on hover/focus of the chip (parent .group) */}
-      <div className="absolute -left-5 top-1/2 -translate-y-1/2 flex flex-col items-center gap-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity">
-        <button
-          aria-label="Increase"
-          onClick={onInc}
-          className="h-5 w-5 grid place-items-center rounded-full bg-sky-600 text-white text-[11px] leading-none dark:bg-sky-400 dark:text-zinc-900 hover:scale-105 active:scale-95 transition-transform"
-        >
-          +
-        </button>
-        <button
-          aria-label="Decrease"
-          onClick={onDec}
-          className="h-5 w-5 grid place-items-center rounded-full bg-sky-600 text-white text-[11px] leading-none dark:bg-sky-400 dark:text-zinc-900 hover:scale-105 active:scale-95 transition-transform"
-        >
-          −
-        </button>
+export default function EquationBalancerPlayground({initialEquation=DEFAULT,mode="playground",puzzleId="custom",date,compact=false,onComplete}:Props){
+  const editable=mode==="playground";
+  const showAtomCounts=mode!=="daily";
+  const [equation,setEquation]=useState(initialEquation);
+  const [coeffs,setCoeffs]=useState<Coefficients>(()=>{const d=parseDraft(initialEquation);return {left:d.left.map(s=>s.coeff),right:d.right.map(s=>s.coeff)};});
+  const [hint,setHint]=useState(false),[autoUsed,setAutoUsed]=useState(false),[moves,setMoves]=useState(0),[shared,setShared]=useState("");
+  const [hasEdited,setHasEdited]=useState(false);
+  const [dailyHintElement,setDailyHintElement]=useState<string>();
+  const inputRef=useRef<HTMLInputElement>(null);
+  const completed=useRef(false),logged=useRef(false);
+  const draft=useMemo(()=>parseDraft(equation),[equation]);
+  const counts=useMemo(()=>reactionCounts(draft,coeffs),[draft,coeffs]);
+  const analysis=useMemo(()=>draft.complete?analyzeBalanceability(draft.left.map(s=>s.formula),draft.right.map(s=>s.formula),countElementsInFormula):null,[draft]);
+  const progress=counts.elements.length?Math.round(counts.matched/counts.elements.length*100):0;
+  const meaningful=mode!=="preview";
+  const status=counts.balanced?"Balanced!":!draft.complete?"Building equation":analysis?.status==="impossible"?"Not balanceable":analysis?.status==="unknown"?"Check manually":"Unbalanced";
+  const statusClass=counts.balanced?"success":draft.complete&&analysis?.status==="impossible"?"danger":"neutral";
+  const params={mode,species_count:draft.left.length+draft.right.length,element_count:counts.elements.length};
+  const updateEquation=(next:string)=>{
+    const d=parseDraft(next);setEquation(next);setCoeffs({left:d.left.map(s=>s.coeff),right:d.right.map(s=>s.coeff)});
+    setHint(false);setAutoUsed(false);setMoves(0);setShared("");setHasEdited(true);completed.current=false;logged.current=false;
+  };
+  useEffect(()=>{
+    if(!editable||!draft.complete)return;
+    const timer=setTimeout(()=>{
+      if(hasEdited&&!logged.current){recordRecent(equation);track("equation_entered",params);logged.current=true;}
+    },500);
+    return()=>clearTimeout(timer);
+  },[equation,draft.complete,hasEdited]);
+  useEffect(()=>{
+    if(!counts.balanced||completed.current||!meaningful||(!moves&&!autoUsed&&!hasEdited))return;
+    completed.current=true;
+    const assisted=autoUsed;
+    recordCompletion({id:puzzleId,mode:mode as "daily"|"practice"|"playground",date:date||utcDate(),assisted,moves});
+    if(editable)recordRecent(equation);
+    track("equation_balanced",{...params,move_count:moves,used_hint:hint,assisted});
+    if(mode==="daily")track("daily_completed",{assisted,move_count:moves,used_hint:hint});
+    if(mode==="practice")track("practice_completed",{assisted,move_count:moves,used_hint:hint});
+    onComplete?.(assisted,moves);
+  },[counts.balanced,autoUsed,moves,hasEdited]);
+  function change(side:Side,i:number,n:number){
+    if(!Number.isInteger(n)||n<1||n>MAX_COEFFICIENT||coeffs[side][i]===n)return;
+    setCoeffs(c=>({...c,[side]:c[side].map((v,j)=>i===j?n:v)}));setMoves(m=>m+1);
+    if(meaningful)track("coefficient_changed",{...params,side,direction:n>coeffs[side][i]?"increase":"decrease"});
+  }
+  function reset(){
+    setCoeffs({left:draft.left.map(s=>s.coeff),right:draft.right.map(s=>s.coeff)});
+    // A reset does not create a second completion for the same exercise.
+    setHint(false);setAutoUsed(false);setShared("");setMoves(0);
+    if(meaningful)track("equation_reset",{mode});
+  }
+  function insert(text:string){
+    const el=inputRef.current;const start=el?.selectionStart??equation.length,end=el?.selectionEnd??start;
+    // Don't insert duplicate delimiters on repeated space presses.
+    if(text===" + "&&(!equation.slice(0,start).trim()||/[+>]\s*$/.test(equation.slice(0,start))||/^\s*\+/.test(equation.slice(end))))return;
+    const next=equation.slice(0,start)+text+equation.slice(end);
+    // Commit the controlled value before placing the caret. A delayed frame can race rapid typing.
+    flushSync(()=>updateEquation(next));
+    el?.focus();el?.setSelectionRange(start+text.length,start+text.length);
+  }
+  function arrow(){
+    const normalized=normalizeArrow(equation);
+    if(normalized.includes("->")){
+      const idx=equation.search(/⇌|<=>|⟷|⇒|→|<-+>|=+>|-+>/);
+      const match=equation.slice(idx).match(/^(⇌|<=>|⟷|⇒|→|<-+>|=+>|-+>)/);
+      const pos=idx+(match?.[0].length||2);
+      inputRef.current?.focus();inputRef.current?.setSelectionRange(pos,pos);return;
+    }
+    insert(" -> ");
+  }
+  function random(){
+    const pool=PUZZLES.filter(p=>p.equation!==equation);
+    updateEquation(pool[Math.floor(Math.random()*pool.length)].equation);
+    track("random_example",{mode});
+  }
+  const hintElement=counts.elements.filter(el=>counts.left[el]!==counts.right[el]).sort((a,b)=>{
+    const occurrences=(el:string)=>[...draft.left,...draft.right].filter(sp=>countElementsInFormula(sp.formula)[el]).length;
+    return occurrences(a)-occurrences(b)||Number(a==="H"||a==="O")-Number(b==="H"||b==="O");
+  })[0];
+  function solve(){
+    if(!analysis?.suggestion)return;
+    setAutoUsed(true);setCoeffs(analysis.suggestion);track("auto_solve_used",params);
+  }
+  async function share(){
+    const message=mode==="daily"?
+      "Chemometry Daily Reaction · "+date+"\n"+(autoUsed?"Completed with solution":"Balanced in "+moves+" adjustments")+"\n"+counts.elements.map(()=> "🟩").join("")+"\nhttps://chemometry.io/daily":
+      "I balanced a chemical equation on Chemometry! https://chemometry.io/playground";
+    try{await navigator.clipboard.writeText(message);setShared("Result copied!");track("share_result",{mode});}catch{setShared("Copy this result: "+message);}
+  }
+  const side=(side:Side)=>draft[side].map((sp,i)=><React.Fragment key={side+"-"+i+"-"+sp.formula}>
+    {i>0&&<span className="equation-plus" aria-hidden>+</span>}
+    <Chip formula={sp.formula} value={coeffs[side][i]??sp.coeff} onChange={n=>change(side,i,n)}/>
+  </React.Fragment>);
+  return <div className={"balancer"+(compact?" compact":"")}>
+    <section className="workbench panel" aria-label="Equation workspace">
+      {editable&&<div className="composer">
+        <div className="composer-top"><label htmlFor="equation-input">Your equation</label><div className="toolbar"><button className="text-button" onClick={random}>↻ Random example</button><button className="text-button" onClick={()=>{updateEquation("");inputRef.current?.focus();}}>Clear</button></div></div>
+        <div className="input-line"><input id="equation-input" ref={inputRef} aria-describedby="input-help" autoCapitalize="off" autoComplete="off" spellCheck={false} maxLength={700}
+          value={equation} placeholder="Type CH4 + O2 → CO2 + H2O" onChange={e=>updateEquation(e.target.value)} onKeyDown={e=>{if(e.key===" "&&!e.ctrlKey&&!e.metaKey&&!e.altKey){e.preventDefault();insert(" + ");}}}/>
+          <button className="arrow-button" onClick={arrow} title="Insert reaction arrow" aria-label="Insert reaction arrow">→</button></div>
+        <p id="input-help" className="muted input-help"><kbd>Space</kbd> adds + <span>·</span> Use the arrow button to enter products.</p>
+      </div>}
+      {!compact&&<div className="equation-labels"><span>REACTANTS</span><span>PRODUCTS</span></div>}
+      <div className="equation-canvas">
+        <div className="equation-side"><AnimatePresence initial={false}>{side("left")}</AnimatePresence>{!draft.left.length&&<span className="empty-formula">Reactants</span>}</div>
+        <span className="reaction-arrow" aria-label="yields">→</span>
+        <div className="equation-side"><AnimatePresence initial={false}>{side("right")}</AnimatePresence>{!draft.right.length&&<span className="empty-formula">Products</span>}</div>
       </div>
-
-      {/* The number itself (no visible input) */}
-      <Motion.span
-        layout
-        transition={springy}
-        className="
-    text-xs font-bold select-none
-    text-[#3F88C5]
-    dark:text-[#E0E0E0]
-  "
-        title="Coefficient"
-      >
-        {value}
-      </Motion.span>
-    </div>
-  );
-}
-
-function SpeciesChip({
-  side, // "left" | "right"
-  name,
-  coeff,
-  onChange,
-}: {
-  side: "left" | "right";
-  name: string;
-  coeff: number;
-  onChange: (n: number) => void;
-}) {
-  const onKey = (e: React.KeyboardEvent) => {
-    if (e.key === "ArrowUp") {
-      e.preventDefault();
-      onChange(coeff + 1);
-    }
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      onChange(Math.max(0, coeff - 1));
-    }
-  };
-
-  return (
-    <Motion.div
-      layout
-      {...fadeUp}
-      role="button"
-      tabIndex={0}
-      onKeyDown={onKey}
-      className="
-  group flex items-center gap-3 px-3 py-2 rounded-2xl border
-  bg-white text-zinc-900
-  dark:bg-zinc-800 dark:text-zinc-100   <— ADD THIS LINE
-  shadow-sm focus:outline-none focus:ring-2 focus:ring-zinc-400/50
-"
-      whileHover={{
-        y: -1.5,
-        rotate: side === "left" ? -0.8 : 0.8,
-        boxShadow: "0 6px 18px rgba(15,23,42,0.18)",
-      }}
-      whileTap={{ scale: 0.98 }}
-      transition={springy}
-    >
-      <CoeffPill
-        value={coeff}
-        onDec={() => onChange(Math.max(0, coeff - 1))}
-        onInc={() => onChange(coeff + 1)}
-      />
-      <div className="font-mono text-sm">{name}</div>
-    </Motion.div>
-  );
-}
-
-// ---- Main component ----
-export default function EquationBalancerPlayground() {
-  const examples = [
-    "C3H8 + O2 -> CO2 + H2O",
-    "Fe + O2 -> Fe2O3",
-    "Na3PO4 + CaCl2 -> Ca3(PO4)2 + NaCl",
-    "KMnO4 + HCl -> KCl + MnCl2 + H2O + Cl2",
-    "CuSO4·5H2O -> CuSO4 + H2O",
-  ];
-
-  const [eqn, setEqn] = useState<string>(examples[0]);
-  const [parsed, setParsed] = useState<SplitEq>(splitEquation(eqn));
-  const [hintUsed, setHintUsed] = useState(false);
-  const [hintText, setHintText] = useState<string | null>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
-
-  function insertAtCursor(text: string) {
-    const el = inputRef.current;
-    if (!el) {
-      setEqn((s) => s + text);
-      return;
-    }
-    const start = el.selectionStart ?? eqn.length;
-    const end = el.selectionEnd ?? eqn.length;
-    const next = eqn.slice(0, start) + text + eqn.slice(end);
-    setEqn(next);
-    requestAnimationFrame(() => {
-      const pos = start + text.length;
-      el.setSelectionRange(pos, pos);
-      el.focus();
-    });
-  }
-
-  function normalizeSpaces(s: string) {
-    return s
-      .replace(/\s+/g, " ")
-      .replace(/\s*\+\s*/g, " + ")
-      .replace(/\s*-\s*>\s*/g, " -> ")
-      .trim();
-  }
-
-  function insertPlusSmart() {
-    const el = inputRef.current;
-    const caret = el?.selectionStart ?? eqn.length;
-    const left = eqn.slice(0, caret);
-    const right = eqn.slice(caret);
-    const next = normalizeSpaces(left + " + " + right);
-    setEqn(next);
-  }
-
-  function insertArrow() {
-    if (eqn.includes("->")) {
-      const el = inputRef.current;
-      if (!el) return;
-      const idx = eqn.indexOf("->") + 2;
-      requestAnimationFrame(() => {
-        el.setSelectionRange(idx + 1, idx + 1);
-        el.focus();
-      });
-      return;
-    }
-    insertAtCursor(" -> ");
-  }
-
-  function onEqnKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
-    if (e.key === " ") {
-      e.preventDefault();
-      insertPlusSmart();
-    }
-  }
-
-  // Initialize coefficients from inline coefficients (e.g., "2H2O")
-  const [coeffs, setCoeffs] = useState<Coeffs>(() => {
-    if (!parsed) return { left: [], right: [] };
-    return {
-      left: parsed.left.map((s) => parseSpecies(s).coeff),
-      right: parsed.right.map((s) => parseSpecies(s).coeff),
-    };
-  });
-
-  const initCoeffs = useMemo<Coeffs>(() => {
-    if (!parsed) return { left: [], right: [] };
-    return {
-      left: parsed.left.map((s) => parseSpecies(s).coeff),
-      right: parsed.right.map((s) => parseSpecies(s).coeff),
-    };
-  }, [parsed]);
-
-  // Re-parse when equation changes
-  useEffect(() => setParsed(splitEquation(eqn)), [eqn]);
-
-  // Reset coeff arrays if species count changes
-  useEffect(() => {
-    setCoeffs(initCoeffs);
-  }, [initCoeffs.left.length, initCoeffs.right.length]);
-
-  // Species list with inline coeff/formula
-  const species = useMemo(() => {
-    if (!parsed) return null;
-    return {
-      left: parsed.left.map(parseSpecies),
-      right: parsed.right.map(parseSpecies),
-    };
-  }, [parsed]);
-
-  const balanceability = useMemo(() => {
-    if (!species) return null;
-    const left = species.left.map((s) => s.formula);
-    const right = species.right.map((s) => s.formula);
-    return analyzeBalanceability(left, right, countElementsInFormula);
-  }, [species]);
-
-  // Compute counts, sums, diffs, balanced flag
-  const counts = useMemo(() => {
-    if (!species) return null;
-    const leftCounts = species.left.map((sp, idx) =>
-      multiplyCounts(
-        countElementsInFormula(sp.formula),
-        coeffs.left[idx] ?? sp.coeff
-      )
-    );
-    const rightCounts = species.right.map((sp, idx) =>
-      multiplyCounts(
-        countElementsInFormula(sp.formula),
-        coeffs.right[idx] ?? sp.coeff
-      )
-    );
-    const leftSum = sumCounts(leftCounts);
-    const rightSum = sumCounts(rightCounts);
-    const elements = mergeElements(leftSum, rightSum);
-    const diff = Object.fromEntries(
-      elements.map((el) => [
-        el,
-        (leftSum[el] || 0) - (rightSum[el] || 0),
-      ])
-    );
-    const balanced =
-      Object.values(diff).every((d) => d === 0) && elements.length > 0;
-    return { leftCounts, rightCounts, leftSum, rightSum, diff, elements, balanced };
-  }, [species, coeffs]);
-
-  function generateHint() {
-    if (!counts) return "Enter an equation first.";
-    const unbalanced = counts.elements.filter((el) => counts.diff[el] !== 0);
-    if (unbalanced.length === 0) return "Already balanced ✔";
-
-    const el = unbalanced[0];
-    return `Focus on balancing ${el} first.`;
-  }
-
-  // Handlers
-  const setLeftCoeff = (i: number, v: number) =>
-    setCoeffs((c) => ({
-      ...c,
-      left: c.left.map((x, j) => (j === i ? v : x)),
-    }));
-  const setRightCoeff = (i: number, v: number) =>
-    setCoeffs((c) => ({
-      ...c,
-      right: c.right.map((x, j) => (j === i ? v : x)),
-    }));
-
-  const resetCoeffs = () => setCoeffs(initCoeffs);
-  const randomExample = () => {
-    const idx = Math.floor(Math.random() * examples.length);
-    setEqn(examples[idx]);
-  };
-
-  const qualityTag = counts?.balanced ? (
-    <Badge variant="good">Balanced ✔</Badge>
-  ) : balanceability?.balanceableAllSpecies === false ? (
-    <Badge variant="bad">Not balanceable with all species present</Badge>
-  ) : counts ? (
-    <Badge variant="warn">Unbalanced</Badge>
-  ) : (
-    <Badge>Enter an equation</Badge>
-  );
-
-  return (
-    <div className="w-full p-4 sm:p-6 lg:p-8">
-      {/* Equation bar (full width) */}
-      <section className="grid gap-3 mb-6">
-        <label className="text-sm font-medium">Equation</label>
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-          <input
-            ref={inputRef}
-            value={eqn}
-            onChange={(e) => setEqn(normalizeSpaces(e.target.value))}
-            onKeyDown={onEqnKeyDown}
-            placeholder="e.g., C3H8 + O2 -> CO2 + H2O"
-            className="flex-1 rounded-2xl px-4 py-3 text-base font-mono
-              border border-zinc-200 bg-white text-zinc-900 placeholder-zinc-400
-              dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100 dark:placeholder-zinc-500"
-          />
-          <div className="flex gap-2">
-            <button
-              onClick={resetCoeffs}
-              className="border rounded-2xl px-4 py-2 text-sm hover:bg-zinc-50 dark:hover:bg-zinc-900"
-            >
-              Reset coeffs
-            </button>
-            <button
-              onClick={randomExample}
-              className="border rounded-2xl px-4 py-2 text-sm hover:bg-zinc-50 dark:hover:bg-zinc-900"
-            >
-              Random example
-            </button>
-            <button
-              onClick={insertArrow}
-              className="border rounded-2xl px-4 py-2 text-sm hover:bg-zinc-50 dark:hover:bg-zinc-900"
-              title="Insert Arrow"
-            >
-              →
-            </button>
-          </div>
+      {draft.error&&<p className="validation" role="status">{draft.error}</p>}
+      {!draft.error&&!draft.complete&&editable&&<p className="muted centered small">Complete both sides to check balance.</p>}
+      <div className="workspace-bottom">
+        <div className="status-group"><span role="status" className={"status "+statusClass}><span className="status-dot"/>{status}</span>
+          {counts.balanced&&autoUsed&&<span className="muted small">Solution revealed</span>}
+          {!compact&&draft.complete&&!counts.balanced&&analysis?.status!=="impossible"&&<button className="text-button hint-button" onClick={()=>{setHint(true);if(mode==="daily")setDailyHintElement(hintElement);track("hint_requested",params);}}>✧ Get hint</button>}
+          {hint&&!counts.balanced&&analysis?.suggestion&&<button className="text-button" onClick={solve}>Reveal solution</button>}
         </div>
-        <p className="text-xs text-zinc-500 dark:text-zinc-400">
-          Tip: You can include coefficients directly (e.g., "2H2 + O2 -&gt; 2H2O").
-          Use parentheses and hydrates like "Ca3(PO4)2" or "CuSO4·5H2O". Press
-          <span className="mx-1 rounded border px-1 py-0.5 bg-zinc-100 dark:bg-zinc-900">
-            Space
-          </span>
-          to insert a <code className="px-1">+</code> between species.
-        </p>
-
-        {/* Status + Hint / Auto-solve row */}
-        <div className="mt-1 flex flex-wrap items-center gap-3">
-          {qualityTag}
-
-          <button
-            onClick={() => {
-              setHintUsed(true);
-              setHintText(generateHint());
-            }}
-            className="px-3 py-1.5 rounded-xl border text-xs hover:bg-zinc-50 dark:hover:bg-zinc-900"
-          >
-            Get hint
-          </button>
-
-          {hintUsed && (
-            <button
-              onClick={() => {
-                if (parsed) {
-                  const solution = solveEquation(
-                    parsed.left.map((s) => parseSpecies(s).formula),
-                    parsed.right.map((s) => parseSpecies(s).formula),
-                    countElementsInFormula
-                  );
-                  if (solution) setCoeffs(solution);
-                }
-              }}
-              className="px-3 py-1.5 rounded-xl border text-xs bg-emerald-600 text-white hover:bg-emerald-700"
-            >
-              Auto solve
-            </button>
-          )}
-        </div>
-
-        {hintText && (
-          <div className="mt-2 text-sm text-amber-700 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 dark:text-amber-100 dark:bg-amber-900/60 dark:border-amber-800">
-            💡 {hintText}
-          </div>
-        )}
-      </section>
-
-      {/* Arrow missing message */}
-      {!parsed && (
-        <div className="p-3 border rounded-xl bg-rose-50 text-rose-800 dark:bg-rose-900/60 dark:text-rose-100 mb-4">
-          Could not find an arrow (-&gt;). Use the form: Reactants -&gt; Products
-        </div>
-      )}
-
-      {/* Main editor */}
-      {parsed && species && (
-        <section className="grid grid-cols-1 gap-6">
-          {/* Chip equation view (always on now) */}
-          <div className="mt-2 rounded-2xl border border-zinc-200 bg-gradient-to-br from-white to-zinc-50 dark:from-zinc-950 dark:to-zinc-900 p-3 flex flex-col items-center">
-            <div className="text-xs text-zinc-500 dark:text-zinc-400 mb-2">
-              Equation
-            </div>
-
-            <Motion.div
-              layout
-              transition={springy}
-              className="flex flex-wrap items-center justify-center gap-2"
-            >
-              <AnimatePresence initial={false}>
-                {species.left.map((sp, idx) => (
-                  <SpeciesChip
-                    key={`L-${sp.formula}-${idx}`}
-                    side="left"
-                    name={sp.formula}
-                    coeff={coeffs.left[idx] ?? sp.coeff}
-                    onChange={(n) => setLeftCoeff(idx, n)}
-                  />
-                ))}
-              </AnimatePresence>
-
-              <Motion.span
-                layout
-                className="mx-2 text-zinc-500 select-none"
-                initial={{ opacity: 0, scale: 0.9 }}
-                animate={{ opacity: 1, scale: 1 }}
-                transition={springy}
-              >
-                →
-              </Motion.span>
-
-              <AnimatePresence initial={false}>
-                {species.right.map((sp, idx) => (
-                  <SpeciesChip
-                    key={`R-${sp.formula}-${idx}`}
-                    side="right"
-                    name={sp.formula}
-                    coeff={coeffs.right[idx] ?? sp.coeff}
-                    onChange={(n) => setRightCoeff(idx, n)}
-                  />
-                ))}
-              </AnimatePresence>
-            </Motion.div>
-          </div>
-
-          {/* Reactants / Products cards — sums only */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* Reactants (Left) */}
-            <div className="p-5 rounded-2xl border border-zinc-200 bg-zinc-50/70 dark:border-zinc-800 dark:bg-zinc-900/80">
-              <div className="flex items-center justify-between mb-3">
-                <h2 className="font-medium">Reactants</h2>
-                <Badge variant="neutral">Left</Badge>
-              </div>
-
-              {counts ? (
-                <>
-                  <ElementSummary sum={counts.leftSum} />
-                  <div className="mt-2 text-xs text-zinc-500 dark:text-zinc-400">
-                    Total atoms on left:{" "}
-                    <span className="font-medium">
-                      {totalAtoms(counts.leftSum)}
-                    </span>
-                  </div>
-                </>
-              ) : (
-                <div className="text-sm text-zinc-500 dark:text-zinc-400">
-                  Start typing an equation above.
-                </div>
-              )}
-            </div>
-
-            {/* Products (Right) */}
-            <div className="p-5 rounded-2xl border border-zinc-200 bg-zinc-50/70 dark:border-zinc-800 dark:bg-zinc-900/80">
-              <div className="flex items-center justify-between mb-3">
-                <h2 className="font-medium">Products</h2>
-                <Badge variant="neutral">Right</Badge>
-              </div>
-
-              {counts ? (
-                <>
-                  <ElementSummary sum={counts.rightSum} />
-                  <div className="mt-2 text-xs text-zinc-500 dark:text-zinc-400">
-                    Total atoms on right:{" "}
-                    <span className="font-medium">
-                      {totalAtoms(counts.rightSum)}
-                    </span>
-                  </div>
-                </>
-              ) : (
-                <div className="text-sm text-zinc-500 dark:text-zinc-400">
-                  Start typing an equation above.
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Element balance table */}
-          {counts && (
-            <div className="p-4 border rounded-2xl overflow-x-auto border-zinc-200 dark:border-zinc-800 bg-white/80 dark:bg-zinc-950/60">
-              <div className="flex items-center justify-between mb-3">
-                <h3 className="font-medium">Element balance</h3>
-                {counts.balanced ? (
-                  <Badge variant="good">All elements balanced</Badge>
-                ) : (
-                  <Badge variant="warn">
-                    Adjust coefficients until all diffs are 0
-                  </Badge>
-                )}
-              </div>
-              <table className="min-w-full text-sm">
-                <thead>
-                  <tr className="text-left text-zinc-500 dark:text-zinc-400">
-                    <th className="py-2 pr-4">Element</th>
-                    <th className="py-2 pr-4">Left</th>
-                    <th className="py-2 pr-4">Right</th>
-                    <th className="py-2 pr-4">Diff (L − R)</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {counts.elements.map((el) => {
-                    const L = counts.leftSum[el] || 0;
-                    const R = counts.rightSum[el] || 0;
-                    const D = counts.diff[el] || 0;
-                    const rowClass =
-                      D === 0
-                        ? "bg-emerald-50 dark:bg-emerald-900/60"
-                        : Math.sign(D) > 0
-                        ? "bg-amber-50 dark:bg-amber-900/60"
-                        : "bg-rose-50 dark:bg-rose-900/60";
-                    return (
-                      <tr key={el} className={`${rowClass} border-b last:border-0`}>
-                        <td className="py-1.5 pr-4 font-medium">{el}</td>
-                        <td className="py-1.5 pr-4">{L}</td>
-                        <td className="py-1.5 pr-4">{R}</td>
-                        <td className="py-1.5 pr-4 font-mono">{D}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-
-          {/* Coaching block */}
-          {counts && !counts.balanced && (
-            <div className="p-4 border rounded-2xl bg-zinc-50 dark:bg-zinc-900/70 dark:border-zinc-800">
-              <h3 className="font-medium mb-2">Try this:</h3>
-              <ul className="list-disc pl-5 space-y-1 text-sm text-zinc-700 dark:text-zinc-300">
-                <li>
-                  Pick an element that appears in the fewest species and balance it
-                  first.
-                </li>
-                <li>
-                  Leave H and O for last if they appear in many places (common in
-                  combustion and redox).
-                </li>
-                <li>
-                  Use even/odd patterns: if O is odd on one side and even on the
-                  other, double a coefficient to make it even.
-                </li>
-              </ul>
-            </div>
-          )}
-
-          <footer className="border-t mt-16">
-  <div className="mx-auto max-w-6xl px-4 sm:px-6 py-6 text-sm 
-                  text-zinc-500 dark:text-zinc-400 
-                  flex flex-col sm:flex-row items-center justify-between gap-2">
-
-    <span>© {new Date().getFullYear()} ChemBalance</span>
-
-    <div className="flex flex-col sm:flex-row gap-2 sm:gap-4 text-center sm:text-right">
-
-      <a 
-        href="mailto:chembalancer@gmail.com" 
-        className="hover:underline"
-      >
-        Feedback
-      </a>
-
-      <a 
-        href="mailto:chembalancer@gmail.com" 
-        className="hover:underline"
-      >
-        Business enquiries
-      </a>
-    </div>
-  </div>
-</footer>
-
-        </section>
-      )}
-    </div>
-  );
+        <button className="text-button" onClick={reset} aria-label="Reset coefficients">↺ Reset</button>
+      </div>
+      {hint&&!counts.balanced&&<div className="hint-callout" role="status"><strong>Try balancing {mode==="daily"?dailyHintElement:hintElement} next.</strong> {mode==="daily"?<span>Count this element on each side yourself, then adjust a coefficient.</span>:hintElement&&<span>There {Math.abs((counts.left[hintElement]||0)-(counts.right[hintElement]||0))===1?"is":"are"} {Math.abs((counts.left[hintElement]||0)-(counts.right[hintElement]||0))} more {hintElement} {Math.abs((counts.left[hintElement]||0)-(counts.right[hintElement]||0))===1?"atom":"atoms"} on the {(counts.left[hintElement]||0)>(counts.right[hintElement]||0)?"reactant":"product"} side. Adjust one coefficient and watch the counts.</span>}</div>}
+      {draft.complete&&analysis?.status==="impossible"&&<p className="validation">No positive whole-number balance exists with every species present. Check the formulas and reaction.</p>}
+      {analysis?.status==="unknown"&&<p className="validation">The solver could not verify this reaction within its limits. You can still balance it manually.</p>}
+    </section>
+    {showAtomCounts&&<section className="conservation panel" aria-label="Live atom counts">
+      <div className="count-heading"><div><h2>{compact?"Atom counts":"Atom conservation"}</h2>{!compact&&<p className="muted small">Match each element on both sides.</p>}</div><span className="count-badge">{counts.matched}/{counts.elements.length} matched</span></div>
+      <div className="progress-track" role="progressbar" aria-label="Matched elements" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}><motion.div initial={false} animate={{width:progress+"%"}} transition={{duration:.25}}/></div>
+      <div className="atom-table" role="table" aria-label="Reactant and product atom totals">
+        <div className="atom-row atom-header" role="row"><span role="columnheader">Element</span><span role="columnheader">Reactants</span><span role="columnheader">Products</span><span role="columnheader">Difference</span></div>
+        {counts.elements.map(el=>{
+          const l=counts.left[el]||0,r=counts.right[el]||0,max=Math.max(l,r,1),ok=l===r;
+          return <div className={"atom-row "+(ok?"matched":"")} key={el} role="row"><span className="element-symbol" role="cell">{el}</span>
+            <span className="atom-value" role="cell"><strong>{l}</strong><span className="atom-bar reactant"><motion.i initial={false} animate={{width:l/max*100+"%"}}/></span></span>
+            <span className="atom-value" role="cell"><strong>{r}</strong><span className="atom-bar product"><motion.i initial={false} animate={{width:r/max*100+"%"}}/></span></span>
+            <span className={"atom-delta "+(ok?"matched-text":"")} role="cell">{ok?"✓":(l-r>0?"+":"")+(l-r)}</span>
+          </div>;
+        })}
+        {!counts.elements.length&&<p className="muted centered small">Enter a chemical formula to see its atoms.</p>}
+      </div>
+      {!compact&&<div className="count-total"><span>Total atoms</span><span>{Object.values(counts.left).reduce((a,b)=>a+b,0)}</span><span>{Object.values(counts.right).reduce((a,b)=>a+b,0)}</span><span> </span></div>}
+    </section>}
+    {counts.balanced&&meaningful&&<div className="completion panel" role="status"><div><strong>{autoUsed?"Solution revealed":"Nicely balanced!"}</strong><p>{autoUsed?"Every atom is conserved. Try another reaction on your own.":"Every element has the same number of atoms on both sides."}</p></div><button className="button primary" onClick={share}>Share result</button>{shared&&<p className="small">{shared}</p>}</div>}
+    {!compact&&<details className="rules"><summary>Balancing tips &amp; notation</summary><ul><li>Change coefficients only; never change subscripts to balance a reaction.</li><li>Press Space to insert +, or use the arrow button to switch sides.</li><li>Click the blue coefficient or use +/− and keyboard arrows to change it.</li><li>Use brackets, hydrates (CuSO4·5H2O), and optional state labels (aq), (s), (l), (g).</li><li>Balance elements appearing in few species first; often leave H and O until last.</li><li>Atom conservation alone does not prove a reaction is chemically possible. Ionic charge balancing is not supported.</li></ul></details>}
+  </div>;
 }

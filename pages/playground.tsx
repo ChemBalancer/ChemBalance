@@ -1,36 +1,13 @@
-import dynamic from "next/dynamic";
-import AppLayout from "../components/AppLayout";
-import Head from "next/head";
-
-const EquationBalancerPlayground = dynamic(
-  () => import("../components/EquationBalancerPlayground"),
-  { ssr: false }
-);
-
-export default function PlaygroundPage() {
-  return (
-    <AppLayout>
-<Head>
-  <title>Chemometry Playground — Balance Chemical Equations</title>
-  <meta
-    name="description"
-    content="Use Chemometry’s interactive playground to balance chemistry equations with real-time atom counting, hints, and animated molecule chips."
-  />
-  <meta name="robots" content="index, follow" />
-  <link rel="canonical" href="https://chemometry.io/playground" />
-</Head>
-
-      <section className="mx-auto max-w-6xl px-4 sm:px-6 py-8">
-        <header className="mb-4">
-          <h1 className="text-2xl font-semibold tracking-tight">Playground</h1>
-          <p className="text-sm text-zinc-600 dark:text-zinc-400">
-            Type an equation, adjust coefficients, and watch atom counts update live.
-          </p>
-        </header>
-        <div className="rounded-3xl border p-4 sm:p-6">
-          <EquationBalancerPlayground />
-        </div>
-      </section>
-    </AppLayout>
-  );
+import AppLayout,{useProgress} from "../components/AppLayout";
+import Meta from "../components/Meta";
+import EquationBalancerPlayground from "../components/EquationBalancerPlayground";
+import {useState} from "react";
+export default function PlaygroundPage(){
+  const data=useProgress();
+  const [selected,setSelected]=useState({equation:"C3H8 + O2 -> CO2 + H2O",key:0});
+  return <AppLayout><Meta title="Chemical Equation Balancer | Chemometry Playground" description="Balance chemical equations interactively. Adjust coefficients, count atoms live, get hints and reveal a whole-number solution." path="/playground"/>
+    <div className="page-heading"><div><h1>Playground</h1><p>Enter a reaction and balance it your way.</p></div></div>
+    <EquationBalancerPlayground key={selected.key} initialEquation={selected.equation}/>
+    {data.recent.length>0&&<section className="recent-section"><h2>Recent equations</h2><div className="recent-list">{data.recent.map(e=><button className="recent-button" key={e} onClick={()=>setSelected(s=>({equation:e,key:s.key+1}))}>{e.replace("->","→")}</button>)}</div></section>}
+  </AppLayout>;
 }

@@ -1,237 +1,95 @@
-// lib/chem/solver.ts
-
-// Build the element matrix A where rows = elements, cols = species.
-// Convention: left species columns are +counts, right species columns are -counts.
-// We want integer x with A x = 0, x ≠ 0, and positive coefficients on both sides.
-
+import { MAX_COEFFICIENT, MAX_SPECIES, Counts } from "./parser";
 export type Side = "left" | "right";
-
-export function buildElementMatrix(
-  leftFormulas: string[],
-  rightFormulas: string[],
-  countFn: (formula: string) => Record<string, number>
-) {
-  const elements = Array.from(
-    new Set(
-      leftFormulas
-        .concat(rightFormulas)
-        .flatMap((f) => Object.keys(countFn(f)))
-    )
-  ).sort((a, b) => a.localeCompare(b));
-
-  const cols = leftFormulas.length + rightFormulas.length;
-  const rows = elements.length;
-  const A: number[][] = Array.from({ length: rows }, () =>
-    Array(cols).fill(0)
-  );
-
-  // Fill columns
-  leftFormulas.forEach((f, j) => {
-    const counts = countFn(f);
-    elements.forEach((el, i) => (A[i][j] = counts[el] || 0));
-  });
-  rightFormulas.forEach((f, k) => {
-    const counts = countFn(f);
-    const col = leftFormulas.length + k;
-    elements.forEach((el, i) => (A[i][col] = -(counts[el] || 0)));
-  });
-
-  return { A, elements };
+export type Coefficients = {left:number[];right:number[]};
+type F = {n:bigint;d:bigint};
+const abs=(n:bigint)=>n<0n?-n:n;
+function gcd(a:bigint,b:bigint):bigint { a=abs(a);b=abs(b);while(b){[a,b]=[b,a%b];}return a; }
+function frac(n:bigint,d=1n):F { if(!d)throw Error("Zero denominator");if(d<0n){n=-n;d=-d;}const g=gcd(n,d)||1n;return {n:n/g,d:d/g};}
+const zero=()=>frac(0n), one=()=>frac(1n);
+const add=(a:F,b:F)=>frac(a.n*b.d+b.n*a.d,a.d*b.d);
+const sub=(a:F,b:F)=>frac(a.n*b.d-b.n*a.d,a.d*b.d);
+const mul=(a:F,b:F)=>frac(a.n*b.n,a.d*b.d);
+const div=(a:F,b:F)=>frac(a.n*b.d,a.d*b.n);
+export function buildElementMatrix(left:string[],right:string[],countFn:(f:string)=>Counts) {
+  const counts=[...left,...right].map(countFn);
+  const elements=Array.from(new Set(counts.flatMap(c=>Object.keys(c)))).sort();
+  return { elements,A:elements.map(el=>counts.map((c,j)=>(c[el]||0)*(j<left.length?1:-1))) };
 }
-
-/* ---------- tiny rational-arithmetic helpers (exact) ---------- */
-
-type Frac = { num: number; den: number }; // den > 0, always reduced
-
-function gcd(a: number, b: number): number {
-  a = Math.abs(a);
-  b = Math.abs(b);
-  while (b !== 0) {
-    const t = a % b;
-    a = b;
-    b = t;
-  }
-  return a || 1;
-}
-
-function lcm(a: number, b: number): number {
-  return (a / gcd(a, b)) * b;
-}
-
-function makeFrac(num: number, den: number = 1): Frac {
-  if (den === 0) throw new Error("Zero denominator");
-  if (den < 0) {
-    num = -num;
-    den = -den;
-  }
-  if (num === 0) return { num: 0, den: 1 };
-  const g = gcd(num, den);
-  return { num: num / g, den: den / g };
-}
-
-function fAdd(a: Frac, b: Frac): Frac {
-  return makeFrac(a.num * b.den + b.num * a.den, a.den * b.den);
-}
-function fSub(a: Frac, b: Frac): Frac {
-  return makeFrac(a.num * b.den - b.num * a.den, a.den * b.den);
-}
-function fMul(a: Frac, b: Frac): Frac {
-  return makeFrac(a.num * b.num, a.den * b.den);
-}
-function fDiv(a: Frac, b: Frac): Frac {
-  return makeFrac(a.num * b.den, a.den * b.num);
-}
-
-/* ---------- solve A x = 0 by treating last variable as 1 ---------- */
-
-function solveRationalForLastColumn(A: number[][]): Frac[] | null {
-  const m = A.length;
-  const n = A[0]?.length ?? 0;
-  if (n <= 1) return null;
-
-  const nvars = n - 1;
-
-  // B x' = b  where B = first n-1 columns, b = -last column
-  const B: Frac[][] = Array.from({ length: m }, (_, i) =>
-    Array.from({ length: nvars }, (_, j) => makeFrac(A[i][j]))
-  );
-  const b: Frac[] = Array.from({ length: m }, (_, i) =>
-    makeFrac(-A[i][n - 1])
-  );
-
-  let row = 0;
-  const pivotRowForCol: number[] = Array(nvars).fill(-1);
-
-  for (let col = 0; col < nvars && row < m; col++) {
-    // find pivot
-    let pivot = row;
-    while (pivot < m && B[pivot][col].num === 0) pivot++;
-    if (pivot === m) continue;
-
-    // swap
-    if (pivot !== row) {
-      [B[pivot], B[row]] = [B[row], B[pivot]];
-      [b[pivot], b[row]] = [b[row], b[pivot]];
+function rref(M:F[][],n:number) {
+  const pivots:number[]=[]; let row=0;
+  for(let col=0;col<n&&row<M.length;col++){
+    const p=M.findIndex((r,i)=>i>=row&&r[col].n!==0n);
+    if(p<0)continue;
+    [M[row],M[p]]=[M[p],M[row]];
+    const val=M[row][col];
+    M[row]=M[row].map(x=>div(x,val));
+    for(let i=0;i<M.length;i++)if(i!==row&&M[i][col].n!==0n){
+      const k=M[i][col];M[i]=M[i].map((x,j)=>sub(x,mul(k,M[row][j])));
     }
-
-    // normalize pivot row so pivot == 1
-    const piv = B[row][col];
-    for (let j = col; j < nvars; j++) B[row][j] = fDiv(B[row][j], piv);
-    b[row] = fDiv(b[row], piv);
-
-    // eliminate in other rows
-    for (let r = 0; r < m; r++) {
-      if (r === row) continue;
-      const factor = B[r][col];
-      if (factor.num === 0) continue;
-      for (let j = col; j < nvars; j++) {
-        B[r][j] = fSub(B[r][j], fMul(factor, B[row][j]));
-      }
-      b[r] = fSub(b[r], fMul(factor, b[row]));
-    }
-
-    pivotRowForCol[col] = row;
-    row++;
+    pivots.push(col);row++;
   }
-
-  // Build one particular solution with free vars = 0
-  const x: Frac[] = Array.from({ length: nvars }, () => makeFrac(0));
-  for (let c = 0; c < nvars; c++) {
-    const r = pivotRowForCol[c];
-    if (r !== -1) x[c] = b[r];
-  }
-
-  // last variable set to 1
-  x.push(makeFrac(1));
-  return x;
+  return pivots;
 }
-
-function fracsToIntegerCoeffs(
-  fv: Frac[],
-  leftLen: number,
-  rightLen: number,
-  A: number[][]
-): { left: number[]; right: number[] } | null {
-  const n = fv.length;
-  if (n === 0) return null;
-
-  // common denominator (LCM of all dens)
-  let commonDen = 1;
-  for (const f of fv) commonDen = lcm(commonDen, f.den);
-
-  // integer vector (might have negatives)
-  let vec = fv.map((f) => (f.num * (commonDen / f.den)) | 0);
-
-  // all zero? no good
-  if (vec.every((v) => v === 0)) return null;
-
-  // flip sign if most entries are negative
-  const neg = vec.filter((v) => v < 0).length;
-  const pos = vec.filter((v) => v > 0).length;
-  if (neg > pos) vec = vec.map((v) => -v);
-
-  const absVec = vec.map((v) => Math.abs(v));
-  const g = absVec.reduce((acc, v) => (v ? gcd(acc, v) : acc), absVec[0] || 1);
-  const final = absVec.map((v) => v / g);
-
-  // sanity check: A * final == 0 exactly
-  for (let i = 0; i < A.length; i++) {
-    let s = 0;
-    for (let j = 0; j < A[i].length; j++) {
-      s += A[i][j] * final[j];
-    }
-    if (s !== 0) {
-      return null;
-    }
-  }
-
-  return {
-    left: final.slice(0, leftLen),
-    right: final.slice(leftLen),
-  };
+function integerize(v:F[],A:number[][],leftLen:number):Coefficients|null {
+  if(v.every(x=>x.n<0n)) v=v.map(x=>frac(-x.n,x.d));
+  if(v.some(x=>x.n<=0n)) return null;
+  const lcm=v.reduce((a,x)=>a/gcd(a,x.d)*x.d,1n);
+  let ints=v.map(x=>x.n*(lcm/x.d));
+  const g=ints.reduce(gcd,0n);ints=ints.map(x=>x/g);
+  if(ints.some(n=>n>BigInt(MAX_COEFFICIENT)))return null;
+  if(A.some(row=>row.reduce((s,x,j)=>s+BigInt(x)*ints[j],0n)!==0n))return null;
+  const out=ints.map(Number);
+  return {left:out.slice(0,leftLen),right:out.slice(leftLen)};
 }
-
-/* ---------- Public helpers used by the UI ---------- */
-
-// Decide if an equation is balanceable with all species present.
-// Also returns a suggested set of coefficients if possible.
-export function analyzeBalanceability(
-  leftFormulas: string[],
-  rightFormulas: string[],
-  countFn: (f: string) => Record<string, number>
-): {
-  balanceableAllSpecies: boolean;
-  nullity: number;
-  suggestion?: { left: number[]; right: number[] };
-} {
-  const { A } = buildElementMatrix(leftFormulas, rightFormulas, countFn);
-  if (A.length === 0 || (A[0]?.length ?? 0) === 0) {
-    return { balanceableAllSpecies: false, nullity: 0 };
+export type Analysis={balanceableAllSpecies:boolean;nullity:number;suggestion?:Coefficients;status:"possible"|"impossible"|"unknown"};
+export function analyzeBalanceability(left:string[],right:string[],countFn:(f:string)=>Counts):Analysis {
+  const impossible=(nullity=0):Analysis=>({balanceableAllSpecies:false,nullity,status:"impossible"});
+  const unknown=(nullity=0):Analysis=>({balanceableAllSpecies:false,nullity,status:"unknown"});
+  if(!left.length||!right.length)return impossible();
+  const n=left.length+right.length;if(n>MAX_SPECIES)return unknown();
+  let A:number[][];
+  try {({A}=buildElementMatrix(left,right,countFn));}catch{return unknown();}
+  if(!A.length||A.some(r=>r.some(x=>!Number.isSafeInteger(x))))return unknown();
+  if(Array.from({length:n},(_,j)=>A.every(r=>!r[j])).some(Boolean))return unknown();
+  const M=A.map(r=>r.map(x=>frac(BigInt(x))));
+  const pivots=rref(M,n),rank=pivots.length,nullity=n-rank;
+  if(!nullity)return impossible();
+  const possible=(suggestion:Coefficients):Analysis=>({balanceableAllSpecies:true,nullity,status:"possible",suggestion});
+  if(nullity===1){
+    const f=Array.from({length:n},(_,j)=>j).find(j=>!pivots.includes(j))!;
+    const v=Array.from({length:n},zero);v[f]=one();
+    pivots.forEach((p,i)=>v[p]=frac(-M[i][f].n,M[i][f].d));
+    if(v.some(x=>x.n<=0n))return impossible(nullity);
+    const solution=integerize(v,A,left.length);return solution?possible(solution):unknown(nullity);
   }
-
-  const raw = solveRationalForLastColumn(A);
-  if (!raw) return { balanceableAllSpecies: false, nullity: 0 };
-
-  const leftLen = leftFormulas.length;
-  const rightLen = rightFormulas.length;
-
-  const suggestion = fracsToIntegerCoeffs(raw, leftLen, rightLen, A);
-  if (!suggestion) return { balanceableAllSpecies: false, nullity: 0 };
-
-  return { balanceableAllSpecies: true, nullity: 1, suggestion };
+  // A strictly positive vector exists iff Ax=0, x>=1 has a feasible vertex.
+  // Enumerate bases with other coordinates fixed at 1, bounded for interactive use.
+  let checks=0,limited=false,oversized=false;
+  const started=Date.now();
+  let found:Coefficients|null=null;
+  const basis:number[]=[];
+  function visit(start:number){
+    if(found||limited)return;
+    if(basis.length===rank){
+      if(++checks>1500 || Date.now()-started>150){limited=true;return;}
+      const set=new Set(basis);
+      const B=M.slice(0,rank).map(row=>[
+        ...basis.map(j=>row[j]),
+        row.reduce((s,x,j)=>set.has(j)?s:sub(s,x),zero())
+      ]);
+      if(rref(B,rank).length!==rank)return;
+      const v=Array.from({length:n},one);
+      basis.forEach((j,i)=>v[j]=B[i][rank]);
+      if(v.some(x=>x.n<x.d))return;
+      found=integerize(v,A,left.length);
+      if(!found)oversized=true;
+      return;
+    }
+    for(let j=start;j<=n-(rank-basis.length);j++){basis.push(j);visit(j+1);basis.pop();if(found||limited)return;}
+  }
+  visit(0);
+  return found?possible(found):limited||oversized?unknown(nullity):impossible(nullity);
 }
-
-// High-level auto-solver used by the "Auto solve" button.
-export function solveEquation(
-  leftFormulas: string[],
-  rightFormulas: string[],
-  countFn: (f: string) => Record<string, number>
-): { left: number[]; right: number[] } | null {
-  const { balanceableAllSpecies, suggestion } = analyzeBalanceability(
-    leftFormulas,
-    rightFormulas,
-    countFn
-  );
-  if (!balanceableAllSpecies || !suggestion) return null;
-  return suggestion;
+export function solveEquation(left:string[],right:string[],countFn:(f:string)=>Counts):Coefficients|null {
+  return analyzeBalanceability(left,right,countFn).suggestion??null;
 }

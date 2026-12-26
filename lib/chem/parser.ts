@@ -1,148 +1,109 @@
-// lib/chem/parser.ts
-
+export type Counts = Record<string, number>;
+export type Species = { coeff: number; formula: string };
+export const MAX_SPECIES = 16;
+export const MAX_COEFFICIENT = 1000000;
+const symbols = new Set("H He Li Be B C N O F Ne Na Mg Al Si P S Cl Ar K Ca Sc Ti V Cr Mn Fe Co Ni Cu Zn Ga Ge As Se Br Kr Rb Sr Y Zr Nb Mo Tc Ru Rh Pd Ag Cd In Sn Sb Te I Xe Cs Ba La Ce Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb Lu Hf Ta W Re Os Ir Pt Au Hg Tl Pb Bi Po At Rn Fr Ra Ac Th Pa U Np Pu Am Cm Bk Cf Es Fm Md No Lr Rf Db Sg Bh Hs Mt Ds Rg Cn Nh Fl Mc Lv Ts Og".split(" "));
 export function normalizeArrow(s: string) {
   return s.replace(/⇌|<=>|⟷|⇒|→|<-+>|=+>|-+>/g, "->");
 }
-
-export function splitEquation(eqn: string): { left: string[]; right: string[] } | null {
-  const arrow = normalizeArrow(eqn);
-  const parts = arrow.split("->");
+export function normalizeSubscripts(s: string) {
+  return s.replace(/[₀-₉]/g, c => String("₀₁₂₃₄₅₆₇₈₉".indexOf(c)));
+}
+export function splitEquation(eqn: string) {
+  const parts = normalizeArrow(eqn).split("->");
   if (parts.length !== 2) return null;
-  const [lhs, rhs] = parts;
-  const left = lhs.split("+").map((s) => s.trim()).filter(Boolean);
-  const right = rhs.split("+").map((s) => s.trim()).filter(Boolean);
-  return { left, right };
+  return { left: parts[0].split("+").map(s=>s.trim()).filter(Boolean), right: parts[1].split("+").map(s=>s.trim()).filter(Boolean) };
 }
-
-export function parseSpecies(raw: string) {
-  const m = raw.match(/^\s*(\d+)\s*(.*)$/);
-  if (m) return { coeff: parseInt(m[1], 10), formula: m[2].trim() };
-  return { coeff: 1, formula: raw.trim() };
+export function parseSpecies(raw: string): Species {
+  const m = normalizeSubscripts(raw).trim().match(/^(\d+)\s*(.*)$/);
+  return m ? {coeff: Number(m[1]), formula:m[2].trim()} : {coeff:1,formula:normalizeSubscripts(raw).trim()};
 }
-
-type Token =
-  | { type: "dot" }
-  | { type: "paren"; value: string }
-  | { type: "elem"; symbol: string; count: number }
-  | { type: "num"; value: number };
-
-export function tokenizeFormula(formula: string): Token[] {
-  const s = formula.replace(/\s+/g, "");
-  const tokens: Token[] = [];
-  let i = 0;
-  while (i < s.length) {
-    const c = s[i];
-    if (c === "·" || c === ".") { tokens.push({ type: "dot" }); i++; continue; }
-    if (/[()\[\]{}]/.test(c)) { tokens.push({ type: "paren", value: c }); i++; continue; }
-    if (/[A-Z]/.test(c)) {
-      let sym = c;
-      if (i + 1 < s.length && /[a-z]/.test(s[i + 1])) { sym += s[i + 1]; i += 2; }
-      else { i++; }
-      let j = i;
-      while (j < s.length && /\d/.test(s[j])) j++;
-      const num = j > i ? parseInt(s.slice(i, j), 10) : 1;
-      i = j;
-      tokens.push({ type: "elem", symbol: sym, count: num });
-      continue;
-    }
-    if (/\d/.test(c)) {
-      let j = i; while (j < s.length && /\d/.test(s[j])) j++;
-      const num = parseInt(s.slice(i, j), 10);
-      tokens.push({ type: "num", value: num });
-      i = j; continue;
-    }
-    i++;
+function add(target: Counts, source: Counts, factor = 1) {
+  for (const [el,n] of Object.entries(source)) {
+    const v = (target[el] || 0) + n * factor;
+    if (!Number.isSafeInteger(v) || v > 1000000) throw new Error("Atom count exceeds the supported range.");
+    target[el] = v;
   }
-  return tokens;
 }
-
-export function tokensToCounts(tokens: Token[]): Map<string, number> {
-  const stack: Array<Map<string, number>> = [new Map()];
-  const openers = new Set(["(", "[", "{"]);
-  const closers = new Set([")", "]", "}"]);
-  const match: Record<string, string> = { ")": "(", "]": "[", "}": "{" };
-  const parenStack: string[] = [];
-
-  const pushCounts = (into: Map<string, number>, elem: string, n: number) => {
-    into.set(elem, (into.get(elem) || 0) + n);
+// Strict recursive parser for neutral species, nested groups and each independent hydrate segment.
+export function countElementsInFormula(formula: string): Counts {
+  const s = normalizeSubscripts(formula).replace(/\s+/g,"").replace(/\((aq|s|l|g)\)$/,"");
+  if (!s || s.length > 180) throw new Error("Enter a complete chemical formula (up to 180 characters).");
+  let i = 0;
+  const number = () => {
+    const start=i;
+    while (/\d/.test(s[i] || "")) i++;
+    const n = i===start ? 1 : Number(s.slice(start,i));
+    if (!Number.isSafeInteger(n) || n<1 || n>1000000) throw new Error("Subscripts and multipliers must be positive integers.");
+    return n;
   };
-
-  let i = 0;
-  while (i < tokens.length) {
-    const t = tokens[i];
-    if (t.type === "elem") { pushCounts(stack.at(-1)!, t.symbol, t.count); i++; continue; }
-    if (t.type === "paren") {
-      const v = t.value;
-      if (openers.has(v)) { parenStack.push(v); stack.push(new Map()); i++; }
-      else if (closers.has(v)) {
-        const opener = match[v];
-        const lastOpener = parenStack.pop();
-        if (lastOpener !== opener) { /* tolerate mismatch */ }
-        const group = stack.pop()!;
-        let mult = 1;
-        const nxt = tokens[i + 1];
-        if (nxt && nxt.type === "num") { mult = nxt.value; i += 2; }
-        else { i++; }
-        const top = stack.at(-1)!;
-        for (const [k, val] of group.entries()) pushCounts(top, k, val * mult);
-      } else { i++; }
-      continue;
-    }
-    if (t.type === "dot") {
-      const nxt = tokens[i + 1];
-      if (nxt && nxt.type === "num") {
-        const N = nxt.value;
-        const sub = tokensToCounts(tokens.slice(i + 2));
-        const top = stack.at(-1)!;
-        for (const [k, val] of sub.entries()) pushCounts(top, k, val * N);
-        break;
+  const close: Record<string,string> = {"(":")","[":"]","{":"}"};
+  function group(end = "", depth = 0): Counts {
+    if (depth>25) throw new Error("Too many nested groups.");
+    const result: Counts = {};
+    while(i<s.length && s[i]!==end && s[i]!=="·" && s[i]!==".") {
+      if (close[s[i]]) {
+        const closer=close[s[i++]];
+        const inner=group(closer,depth+1);
+        if (s[i]!==closer) throw new Error("Check the matching brackets.");
+        i++;
+        add(result,inner,number());
+      } else {
+        const m=s.slice(i).match(/^[A-Z][a-z]?/);
+        if(!m) throw new Error("Use valid element symbols, subscripts and brackets. Ionic charges are not supported yet.");
+        const el=m[0]; i+=el.length;
+        if(!symbols.has(el)) throw new Error("Unknown element: "+el);
+        add(result,{[el]:number()});
       }
-      i++; continue;
     }
-    if (t.type === "num") {
-      const N = t.value;
-      const nxt = tokens[i + 1];
-      if (!nxt) { i++; continue; }
-      if (nxt.type === "elem") { pushCounts(stack.at(-1)!, nxt.symbol, nxt.count * N); i += 2; continue; }
-      if (nxt.type === "paren" && /[\(\[\{]/.test(nxt.value)) {
-        let depth = 0, j = i + 1;
-        for (; j < tokens.length; j++) {
-          const u = tokens[j];
-          if (u.type === "paren" && /[\(\[\{]/.test(u.value)) depth++;
-          else if (u.type === "paren" && /[\)\]\}]/.test(u.value)) {
-            depth--; if (depth === 0) { j++; break; }
-          }
-        }
-        const sub = tokensToCounts(tokens.slice(i + 1, j));
-        const top = stack.at(-1)!;
-        for (const [k, val] of sub.entries()) pushCounts(top, k, val * N);
-        i = j; continue;
-      }
-      i++; continue;
-    }
-    i++;
+    if(!Object.keys(result).length) throw new Error("A formula or group cannot be empty.");
+    return result;
   }
-  return stack[0];
+  const result:Counts={};
+  while(i<s.length) {
+    const factor=number();
+    add(result,group(),factor);
+    if(i===s.length) break;
+    if(s[i]!=="·" && s[i]!==".") throw new Error("Check the formula.");
+    i++;
+    if(i===s.length) throw new Error("Complete the hydrate formula.");
+  }
+  return result;
 }
-
-export function countElementsInFormula(formula: string): Record<string, number> {
-  const tokens = tokenizeFormula(formula);
-  const counts = tokensToCounts(tokens);
-  return Object.fromEntries([...counts.entries()].sort(([a],[b]) => a.localeCompare(b)));
+export function multiplyCounts(counts: Counts, k: number): Counts {
+  return Object.fromEntries(Object.entries(counts).map(([el,n])=>[el,n*k]));
 }
-
-export function multiplyCounts(counts: Record<string, number>, k: number) {
-  const out: Record<string, number> = {};
-  for (const [el, n] of Object.entries(counts)) out[el] = n * k;
+export function sumCounts(list: Counts[]): Counts {
+  const out: Counts={};
+  for(const obj of list) for(const [el,n] of Object.entries(obj)) out[el]=(out[el]||0)+n;
   return out;
 }
-
-export function sumCounts(list: Array<Record<string, number>>) {
-  const out = new Map<string, number>();
-  for (const obj of list) for (const [el, n] of Object.entries(obj)) out.set(el, (out.get(el) || 0) + n);
-  return Object.fromEntries([...out.entries()].sort(([a],[b]) => a.localeCompare(b)));
+export function mergeElements(lhs: Counts,rhs: Counts) {
+  return Array.from(new Set([...Object.keys(lhs),...Object.keys(rhs)])).sort();
 }
-
-export function mergeElements(lhs: Record<string, number>, rhs: Record<string, number>) {
-  return Array.from(new Set([...Object.keys(lhs), ...Object.keys(rhs)])).sort((a,b)=>a.localeCompare(b));
+export type ParsedDraft = {left:Species[];right:Species[];hasArrow:boolean;complete:boolean;error:string|null};
+export function parseDraft(input:string):ParsedDraft {
+  const parts=normalizeArrow(input).split("->");
+  const result:ParsedDraft={left:[],right:[],hasArrow:parts.length>1,complete:false,error:null};
+  if(parts.length>2) return {...result,error:"Use only one reaction arrow."};
+  if(input.length>700) return {...result,error:"Keep the equation under 700 characters."};
+  if(/\^|[⁺⁻]|\+\s*\+|(?:^|->)\s*\+|(?:\(aq\)|\(s\)|\(l\)|\(g\))\s*[-−]/.test(normalizeArrow(input)))
+    return {...result,error:"Check the separators. Ionic charge notation is not supported yet."};
+  for(let side=0;side<parts.length;side++) {
+    const chunks=parts[side].split("+");
+    for(let j=0;j<chunks.length;j++) {
+      const raw=chunks[j].trim();
+      if(!raw) continue;
+      const species=parseSpecies(raw);
+      try {
+        if(!Number.isSafeInteger(species.coeff)||species.coeff<1||species.coeff>MAX_COEFFICIENT) throw new Error("Use positive whole-number coefficients.");
+        countElementsInFormula(species.formula);
+        (side===0?result.left:result.right).push(species);
+      } catch(e) { result.error=(e as Error).message; }
+    }
+  }
+  if(result.left.length+result.right.length>MAX_SPECIES) result.error="Use at most "+MAX_SPECIES+" species.";
+  // Missing/incomplete trailing terms never count as balanced.
+  result.complete=!result.error && parts.length===2 && result.left.length>0 && result.right.length>0 && parts.every(p=>!p.trim().endsWith("+"));
+  return result;
 }

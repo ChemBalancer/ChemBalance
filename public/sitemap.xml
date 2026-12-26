@@ -1,16 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-
-  <url>
-    <loc>https://chemometry.io/</loc>
-    <changefreq>weekly</changefreq>
-    <priority>1.0</priority>
-  </url>
-
-  <url>
-    <loc>https://chemometry.io/playground</loc>
-    <changefreq>weekly</changefreq>
-    <priority>0.9</priority>
-  </url>
-
+  <url><loc>https://chemometry.io/</loc></url>
+  <url><loc>https://chemometry.io/playground</loc></url>
+  <url><loc>https://chemometry.io/daily</loc></url>
+  <url><loc>https://chemometry.io/practice</loc></url>
+  <url><loc>https://chemometry.io/periodic-table</loc></url>
+  <url><loc>https://chemometry.io/challenges</loc></url>
+  <url><loc>https://chemometry.io/mystery-element</loc></url>
+  <url><loc>https://chemometry.io/element-locator</loc></url>
+  <url><loc>https://chemometry.io/privacy</loc></url>
 </urlset>
